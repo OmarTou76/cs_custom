@@ -2,8 +2,9 @@
  * @file    scan.c
  * @brief   Batch-based port scanner with parallel workers.
  *
- * Ports are scanned in batches of BATCH_PORTS. min(speedup, batches) workers each
- * own a pcap handle and claim batches from a shared counter until none is left
+ * Ports are scanned in batches, small enough to give every thread of --speedup one
+ * (BATCH_PORTS at most). min(speedup, ports) workers each own a pcap handle and
+ * claim batches from a shared counter until none is left
  * (with speedup 0, the main thread is the only worker). All workers see every
  * reply; each keeps only those matching its own probes.
  */
@@ -13,8 +14,8 @@
 /* --- private API --- */
 
 /*
- * Shared by every worker of one target. The mutex guards three things only:
- * nextBatch, the opening of each pcap handle, and the progress dots.
+ * Shared by every worker of one target. The mutex guards nextBatch and the
+ * progress dots.
  * Not the socket (each sendto() is one system call) and not results (each
  * batch writes only its own rows). It lives on scanTarget()'s stack: safe
  * because scanTarget() joins every thread before returning.
@@ -24,6 +25,7 @@ typedef struct {
 	const Options* options;
 	const Target* target;
 	PortResult* results;
+	int batchPorts;
 	int nextBatch;
 	pthread_mutex_t lock;
 } ScanJob;
@@ -67,7 +69,7 @@ static int buildBatch(const ScanJob* job, int first, int count, Probe* probes)
  * @param   job      The shared scan job (options, target, results table).
  * @param   capture  This worker's pcap handle, already open BEFORE the first send.
  * @param   first    Index in options->ports of the batch's first port.
- * @param   count    Number of ports in the batch (BATCH_PORTS, fewer for the last one).
+ * @param   count    Number of ports in the batch (job->batchPorts, fewer for the last one).
  * @return  Nothing.
  */
 static void scanBatch(ScanJob* job, pcap_t* capture, int first, int count)
@@ -107,7 +109,7 @@ static void scanBatch(ScanJob* job, pcap_t* capture, int first, int count)
  *
  * @param   job    The shared scan job.
  * @param   first  Out: index in options->ports of the claimed batch's first port.
- * @param   count  Out: number of ports in it (BATCH_PORTS, fewer for the last batch).
+ * @param   count  Out: number of ports in it (job->batchPorts, fewer for the last batch).
  * @return  true if a batch was claimed, false when every batch is already taken.
  */
 static bool takeBatch(ScanJob* job, int* first, int* count)
@@ -116,7 +118,7 @@ static bool takeBatch(ScanJob* job, int* first, int* count)
 	*first = job->nextBatch;
 
 	if(*first < job->options->portCount) {
-		job->nextBatch += BATCH_PORTS;
+		job->nextBatch += job->batchPorts;
 	}
 
 	pthread_mutex_unlock(&job->lock);
@@ -125,8 +127,8 @@ static bool takeBatch(ScanJob* job, int* first, int* count)
 	}
 
 	*count = job->options->portCount - *first;
-	if(*count > BATCH_PORTS) {
-		*count = BATCH_PORTS;
+	if(*count > job->batchPorts) {
+		*count = job->batchPorts;
 	}
 	return true;
 }
@@ -152,10 +154,7 @@ static void* worker(void* arg)
 	int first;
 	int count;
 
-	pthread_mutex_lock(&job->lock);
 	capture = openCapture(job->target);
-	pthread_mutex_unlock(&job->lock);
-
 	if(capture == NULL) {
 		return NULL;
 	}
@@ -173,14 +172,31 @@ static void* worker(void* arg)
 }
 
 /**
- * @brief   Number of batches: portCount / BATCH_PORTS, rounded up (50 ports -> 4 batches).
+ * @brief   Ports per batch: as many as possible (one wait covers them all), but few enough
+ *          to leave a batch for each thread (1024 ports, 250 threads -> 4).
+ *
+ * @param   options  The parsed options.
+ * @return  From 1 to BATCH_PORTS.
+ */
+static int getBatchPorts(const Options* options)
+{
+	int ports = BATCH_PORTS;
+
+	if(options->speedup > 0 && options->portCount / options->speedup < ports) {
+		ports = options->portCount / options->speedup;
+	}
+	return (ports > 0 ? ports : 1);
+}
+
+/**
+ * @brief   Number of batches: portCount / batchPorts, rounded up (50 ports by 16 -> 4 batches).
  *
  * @param   job  The shared scan job.
  * @return  The number of batches.
  */
 static int getNumBatches(ScanJob* job)
 {
-	return (job->options->portCount + BATCH_PORTS - 1) / BATCH_PORTS;
+	return (job->options->portCount + job->batchPorts - 1) / job->batchPorts;
 }
 
 /**
@@ -257,6 +273,7 @@ int scanTarget(
 		.options = options,
 		.target = target,
 		.results = results,
+		.batchPorts = getBatchPorts(options),
 		.nextBatch = 0,
 	};
 	uint64_t start;
